@@ -1,0 +1,353 @@
+-- ============================================================================
+-- AG-13: Cortex AI Gateway Cost Management — Physical POC & L&D SQL Script
+-- Target Account : <YOUR_ACCOUNT_IDENTIFIER> (Enterprise Edition or higher)
+-- Use Case       : FinOps UC-002 (Shared Resource Budgets + Per-User Quotas)
+-- Official Docs  : https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-ai-gateway/cost-management
+--
+-- SAFETY NOTES:
+--   1. Replace placeholders (<YOUR_EMAIL>, <YOUR_PUBLIC_IPV4>) before running.
+--   2. Never hardcode PAT secrets into this file. Generate PATs in Snowsight
+--      or via ALTER USER ... ADD PROGRAMMATIC ACCESS TOKEN and store in env vars.
+--   3. Keep SET_QUOTA_USER_SCOPE strictly scoped to AI_GATEWAY_DEMO_ROLE so
+--      other account users on your shared Snowflake account are never blocked accidentally.
+-- ============================================================================
+
+-- ============================================================================
+-- PHASE 0: Pre-Flight Discovery (Run as ACCOUNTADMIN)
+-- ============================================================================
+USE ROLE ACCOUNTADMIN;
+
+-- Inspect the built-in SNOWFLAKE AI Gateway object (there is no CREATE AI GATEWAY)
+SHOW AI GATEWAYS;
+DESCRIBE AI GATEWAY SNOWFLAKE;
+SHOW GRANTS ON AI GATEWAY SNOWFLAKE;
+
+-- Check account model / cross-region settings (needed if a model is cross-region)
+SHOW PARAMETERS LIKE 'CORTEX_MODELS_ALLOWLIST' IN ACCOUNT;
+SHOW PARAMETERS LIKE 'CORTEX_ENABLED_CROSS_REGION' IN ACCOUNT;
+
+-- Confirm current IPv4 for Network Policy (required for PAT authentication)
+SELECT CURRENT_IP_ADDRESS() AS MY_IPV4;
+
+
+-- ============================================================================
+-- PHASE 1: Schema, Roles, RBAC Separation, Tags, Test Users & Alert Table
+-- ============================================================================
+USE ROLE ACCOUNTADMIN;
+
+CREATE DATABASE IF NOT EXISTS HORIZON_POC_DB;
+CREATE SCHEMA IF NOT EXISTS HORIZON_POC_DB.AI_FINOPS;
+
+-- FinOps audit table written by the Budget Custom Action stored procedure
+CREATE TABLE IF NOT EXISTS HORIZON_POC_DB.AI_FINOPS.FINOPS_BUDGET_ALERTS (
+    ALERT_ID        STRING DEFAULT UUID_STRING(),
+    TRIGGERED_AT    TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    BUDGET_NAME     STRING,
+    THRESHOLD_TYPE  STRING,
+    THRESHOLD_PCT   NUMBER,
+    ACTION_TAKEN    STRING,
+    NOTES           STRING
+);
+
+-- Cost-center tag used to pool Shared Resource Budget consumption
+CREATE TAG IF NOT EXISTS HORIZON_POC_DB.AI_FINOPS.COST_CENTER
+    ALLOWED_VALUES 'FINOPS_UC002', 'PLATFORM_ENG', 'DATA_SCIENCE';
+
+-- Dedicated roles separating Inference (USAGE) from FinOps Observability (MONITOR)
+CREATE ROLE IF NOT EXISTS AI_GATEWAY_DEMO_ROLE;
+CREATE ROLE IF NOT EXISTS FINOPS_MONITOR_ROLE;
+
+-- Grant AI Gateway USAGE + underlying Cortex model access ONLY to demo role
+-- Note: In production, review and revoke PUBLIC USAGE if enabled by default:
+-- REVOKE USAGE ON AI GATEWAY SNOWFLAKE FROM PUBLIC;
+GRANT USAGE ON AI GATEWAY SNOWFLAKE TO ROLE AI_GATEWAY_DEMO_ROLE;
+GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE AI_GATEWAY_DEMO_ROLE;
+
+-- Grant MONITOR on AI Gateway + Usage Viewer to FinOps role (cannot invoke models!)
+GRANT MONITOR ON AI GATEWAY SNOWFLAKE TO ROLE FINOPS_MONITOR_ROLE;
+GRANT DATABASE ROLE SNOWFLAKE.USAGE_VIEWER TO ROLE FINOPS_MONITOR_ROLE;
+GRANT USAGE ON DATABASE HORIZON_POC_DB TO ROLE FINOPS_MONITOR_ROLE;
+GRANT USAGE ON SCHEMA HORIZON_POC_DB.AI_FINOPS TO ROLE FINOPS_MONITOR_ROLE;
+GRANT SELECT ON TABLE HORIZON_POC_DB.AI_FINOPS.FINOPS_BUDGET_ALERTS TO ROLE FINOPS_MONITOR_ROLE;
+
+-- Grant current admin role to manage Horizon POC objects cleanly
+GRANT USAGE ON DATABASE HORIZON_POC_DB TO ROLE AI_GATEWAY_DEMO_ROLE;
+GRANT USAGE ON SCHEMA HORIZON_POC_DB.AI_FINOPS TO ROLE AI_GATEWAY_DEMO_ROLE;
+
+-- Create two isolated demo users (TYPE = PERSON allows both PAT API & Snowsight MY_BUDGET_SUMMARY)
+-- Replace <YOUR_TEST_EMAIL_1> / <YOUR_TEST_EMAIL_2> with verified Snowflake emails if testing email alerts.
+CREATE USER IF NOT EXISTS AI_POC_USER_1
+    TYPE = PERSON
+    DEFAULT_ROLE = AI_GATEWAY_DEMO_ROLE
+    EMAIL = '<YOUR_TEST_EMAIL_1>'
+    MUST_CHANGE_PASSWORD = FALSE
+    COMMENT = 'AG-13 UC-002 User 1 (quota burst test subject)';
+
+CREATE USER IF NOT EXISTS AI_POC_USER_2
+    TYPE = PERSON
+    DEFAULT_ROLE = AI_GATEWAY_DEMO_ROLE
+    EMAIL = '<YOUR_TEST_EMAIL_2>'
+    MUST_CHANGE_PASSWORD = FALSE
+    COMMENT = 'AG-13 UC-002 User 2 (isolation control subject - stays unblocked)';
+
+GRANT ROLE AI_GATEWAY_DEMO_ROLE TO USER AI_POC_USER_1;
+GRANT ROLE AI_GATEWAY_DEMO_ROLE TO USER AI_POC_USER_2;
+
+-- Tag BOTH users with COST_CENTER = 'FINOPS_UC002' so their pooled spend feeds the Shared Resource Budget
+ALTER USER AI_POC_USER_1 SET TAG HORIZON_POC_DB.AI_FINOPS.COST_CENTER = 'FINOPS_UC002';
+ALTER USER AI_POC_USER_2 SET TAG HORIZON_POC_DB.AI_FINOPS.COST_CENTER = 'FINOPS_UC002';
+
+-- Network Policy for PAT authentication (replace <YOUR_PUBLIC_IPV4> e.g. 203.0.113.10/32)
+CREATE OR REPLACE NETWORK RULE HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_POC_NET_RULE
+    MODE = INGRESS
+    TYPE = IPV4
+    VALUE_LIST = ('<YOUR_PUBLIC_IPV4>/32');
+
+CREATE OR REPLACE NETWORK POLICY AI_GATEWAY_POC_NET_POLICY
+    ALLOWED_NETWORK_RULE_LIST = ('HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_POC_NET_RULE');
+
+ALTER USER AI_POC_USER_1 SET NETWORK_POLICY = AI_GATEWAY_POC_NET_POLICY;
+ALTER USER AI_POC_USER_2 SET NETWORK_POLICY = AI_GATEWAY_POC_NET_POLICY;
+
+-- Generate short-lived PATs (copy secrets immediately; they are shown only once!)
+ALTER USER AI_POC_USER_1 ADD PROGRAMMATIC ACCESS TOKEN AG13_USER1_PAT
+    DAYS_TO_EXPIRY = 7
+    ROLE_RESTRICTION = AI_GATEWAY_DEMO_ROLE;
+
+ALTER USER AI_POC_USER_2 ADD PROGRAMMATIC ACCESS TOKEN AG13_USER2_PAT
+    DAYS_TO_EXPIRY = 7
+    ROLE_RESTRICTION = AI_GATEWAY_DEMO_ROLE;
+
+
+-- ============================================================================
+-- PHASE 2: Shared Resource Budget + Custom Action Stored Procedure (UC-002)
+-- ============================================================================
+USE ROLE ACCOUNTADMIN;
+USE DATABASE HORIZON_POC_DB;
+USE SCHEMA AI_FINOPS;
+
+-- 2.1 Notification integration (Email) — replace <YOUR_VERIFIED_FINOPS_EMAIL>
+CREATE NOTIFICATION INTEGRATION IF NOT EXISTS FINOPS_BUDGET_EMAIL_INT
+    TYPE = EMAIL
+    ENABLED = TRUE
+    ALLOWED_RECIPIENTS = ('<YOUR_VERIFIED_FINOPS_EMAIL>');
+
+GRANT USAGE ON INTEGRATION FINOPS_BUDGET_EMAIL_INT TO APPLICATION SNOWFLAKE;
+
+-- 2.2 Custom Action Stored Procedure invoked when Budget crosses threshold
+-- Note: EXECUTE AS OWNER lets the proc insert into FINOPS_BUDGET_ALERTS safely.
+-- To demonstrate optional automated circuit-breaking, uncomment the REVOKE statement.
+CREATE OR REPLACE PROCEDURE HORIZON_POC_DB.AI_FINOPS.LOG_AND_MITIGATE_BUDGET_BREACH(
+    BUDGET_NAME STRING,
+    THRESHOLD_TYPE STRING,
+    THRESHOLD_PCT NUMBER,
+    REVOKE_DEMO_ROLE BOOLEAN
+)
+RETURNS STRING
+LANGUAGE SQL
+EXECUTE AS OWNER
+AS
+$$
+BEGIN
+    INSERT INTO HORIZON_POC_DB.AI_FINOPS.FINOPS_BUDGET_ALERTS
+        (BUDGET_NAME, THRESHOLD_TYPE, THRESHOLD_PCT, ACTION_TAKEN, NOTES)
+    VALUES
+        (:BUDGET_NAME, :THRESHOLD_TYPE, :THRESHOLD_PCT,
+         IFF(:REVOKE_DEMO_ROLE, 'LOGGED_AND_REVOKED_GATEWAY_USAGE', 'LOGGED_ALERT_ONLY'),
+         'Automated custom action triggered by Snowflake Budget evaluation.');
+
+    IF (:REVOKE_DEMO_ROLE) THEN
+        REVOKE USAGE ON AI GATEWAY SNOWFLAKE FROM ROLE AI_GATEWAY_DEMO_ROLE;
+    END IF;
+
+    RETURN 'Handled threshold ' || :THRESHOLD_PCT || '% (' || :THRESHOLD_TYPE || ') for ' || :BUDGET_NAME;
+END;
+$$;
+
+-- Mandatory: APPLICATION SNOWFLAKE must have USAGE to invoke the custom action proc
+GRANT USAGE ON DATABASE HORIZON_POC_DB TO APPLICATION SNOWFLAKE;
+GRANT USAGE ON SCHEMA HORIZON_POC_DB.AI_FINOPS TO APPLICATION SNOWFLAKE;
+GRANT USAGE ON PROCEDURE HORIZON_POC_DB.AI_FINOPS.LOG_AND_MITIGATE_BUDGET_BREACH(STRING, STRING, NUMBER, BOOLEAN)
+    TO APPLICATION SNOWFLAKE;
+
+-- 2.3 Create & configure the Shared Resource Custom Budget
+-- Note: Custom budgets do NOT need !ACTIVATE() (only ACCOUNT_ROOT_BUDGET does).
+CREATE SNOWFLAKE.CORE.BUDGET IF NOT EXISTS HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET();
+
+-- Positive integer spending limit (>= 1 AI credit per month)
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!SET_SPENDING_LIMIT(2);
+
+-- Track AI Gateway consumption for users tagged COST_CENTER = 'FINOPS_UC002'
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!ADD_SHARED_RESOURCE('AI GATEWAY');
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!SET_USER_TAGS(
+    [[(SELECT SYSTEM$REFERENCE('TAG', 'HORIZON_POC_DB.AI_FINOPS.COST_CENTER', 'SESSION', 'APPLYBUDGET')), 'FINOPS_UC002']],
+    'UNION'
+);
+
+-- Set low-latency 1-hour evaluation tier for POC/demo (12x budget compute cost!)
+-- IMPORTANT: Revert to 'TIER_6H' in Phase 5 immediately after demo!
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!SET_REFRESH_TIER('TIER_1H');
+
+-- Standard notification threshold evaluates PROJECTED spend (50% of 2 = 1 projected credit)
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!SET_NOTIFICATION_THRESHOLD(50);
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!SET_EMAIL_NOTIFICATIONS(
+    'FINOPS_BUDGET_EMAIL_INT',
+    '<YOUR_VERIFIED_FINOPS_EMAIL>'
+);
+
+-- Custom action on ACTUAL 50% spend (= 1 actual credit across the tagged team)
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!ADD_CUSTOM_ACTION(
+    SYSTEM$REFERENCE('PROCEDURE', 'HORIZON_POC_DB.AI_FINOPS.LOG_AND_MITIGATE_BUDGET_BREACH(STRING, STRING, NUMBER, BOOLEAN)', 'SESSION', 'USAGE'),
+    ARRAY_CONSTRUCT('AI_GATEWAY_TEAM_BUDGET', 'ACTUAL', 50, FALSE),
+    'ACTUAL',
+    50
+);
+
+
+-- ============================================================================
+-- PHASE 3: Per-User Quota Setup (Scoped Strictly to AI_GATEWAY_DEMO_ROLE)
+-- ============================================================================
+CREATE SNOWFLAKE.CORE.QUOTA IF NOT EXISTS HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA();
+
+-- Attach AI GATEWAY domain
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!ADD_SHARED_RESOURCE('AI GATEWAY');
+
+-- CRITICAL SAFETY GUARD: Scope ONLY to AI_GATEWAY_DEMO_ROLE, excluding ACCOUNTADMIN
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!SET_QUOTA_USER_SCOPE(PARSE_JSON('{
+  "applies_to": {
+    "type": "GROUP_OF_USERS",
+    "roles": ["AI_GATEWAY_DEMO_ROLE"]
+  },
+  "excluded_by": {
+    "roles": ["ACCOUNTADMIN"]
+  }
+}'));
+
+-- Whole-number limits (>= 1 credit minimum; decimals are invalid)
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!SET_PER_USER_LIMIT(1, 'DAILY');
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!SET_PER_USER_LIMIT(5, 'MONTHLY');
+
+-- Configure warning & breach notification thresholds + admin alert recipients
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!SET_ADMIN_EMAILS('<YOUR_VERIFIED_FINOPS_EMAIL>');
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!ADD_NOTIFICATION_THRESHOLD(80, 'PROJECTED', TRUE, 'DAILY');
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!ADD_NOTIFICATION_THRESHOLD(100, 'ACTUAL', TRUE, 'DAILY');
+
+-- Enable automatic blocking + email notification to the blocked user
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!SET_BLOCK_ENFORCEMENT_ENABLED(TRUE, TRUE);
+
+
+-- ============================================================================
+-- PHASE 4: Live Verification, Traces, Attribution & Measurement Queries
+-- ============================================================================
+
+-- 4.1 Near-real-time OpenTelemetry traces (request/span latency, model, tokens, errors)
+SELECT
+    TIMESTAMP,
+    TRACE['trace_id']::STRING        AS TRACE_ID,
+    RECORD['name']::STRING           AS SPAN_NAME,
+    RESOURCE_ATTRIBUTES,
+    RECORD_ATTRIBUTES,
+    VALUE
+FROM TABLE(AGENT_TRACE_TABLE('SNOWFLAKE'))
+WHERE TIMESTAMP >= DATEADD('hour', -4, CURRENT_TIMESTAMP())
+ORDER BY TIMESTAMP DESC
+LIMIT 50;
+
+-- 4.2 Self-service quota check (run while logged in as AI_POC_USER_1 or admin)
+SELECT * FROM TABLE(SNOWFLAKE.LOCAL.MY_BUDGET_SUMMARY());
+
+-- 4.3 Quota active blocks & historical block/unblock audit
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!GET_ACTIVE_BLOCKS_V2();
+
+SELECT
+    ACTION_AT,
+    ACTION,
+    USER_NAME,
+    CYCLE,
+    PER_USER_LIMIT,
+    CREDITS,
+    BLOCKED_UNTIL
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUOTA_ACCESS_BLOCK_HISTORY
+ORDER BY ACTION_AT DESC
+LIMIT 50;
+
+-- Optional: Quota evaluation telemetry events (snow.cost.quota)
+SELECT
+    TIMESTAMP,
+    SCOPE,
+    RECORD,
+    RECORD_ATTRIBUTES,
+    VALUE
+FROM SNOWFLAKE.TELEMETRY.EVENTS
+WHERE SCOPE['name']::STRING = 'snow.cost.quota'
+  AND TIMESTAMP >= DATEADD('day', -1, CURRENT_TIMESTAMP())
+ORDER BY TIMESTAMP DESC
+LIMIT 50;
+
+-- 4.4 Gateway & per-user credit attribution (ACCOUNT_USAGE views have loading latency)
+SELECT
+    REQUEST_ID,
+    GATEWAY_NAME,
+    USER_ID,
+    SERVICE_TYPE,
+    OPERATION_DETAILS,
+    CREDITS,
+    CREDITS_GRANULAR
+FROM SNOWFLAKE.ACCOUNT_USAGE.AI_GATEWAY_USAGE_HISTORY
+ORDER BY REQUEST_ID DESC
+LIMIT 50;
+
+SELECT
+    USAGE_HOUR,
+    USER_NAME,
+    SERVICE_TYPE,
+    ENTITY_TYPE,
+    ENTITY_NAME,
+    CREDITS
+FROM SNOWFLAKE.ACCOUNT_USAGE.USER_AI_USAGE_HISTORY
+WHERE USAGE_HOUR >= DATEADD('day', -2, CURRENT_TIMESTAMP())
+ORDER BY USAGE_HOUR DESC, CREDITS DESC;
+
+-- 4.5 Inspect Budget state, measurements & Custom Action execution log
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!GET_NOTIFICATION_THRESHOLD();
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!GET_CUSTOM_ACTIONS();
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!GET_SPENDING_HISTORY();
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!GET_MEASUREMENT_TABLE();
+
+SELECT *
+FROM HORIZON_POC_DB.AI_FINOPS.FINOPS_BUDGET_ALERTS
+ORDER BY TRIGGERED_AT DESC;
+
+
+-- ============================================================================
+-- PHASE 5: Recovery Overrides, Cost Hygiene & Optional Cleanup
+-- ============================================================================
+
+-- 5.1 Lift AI_POC_USER_1 block immediately via temporary override (expires after 7 days)
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!SET_USER_QUOTA_OVERRIDE(
+    ['AI_POC_USER_1'],
+    'DAILY',
+    5,
+    DATEADD('day', 7, CURRENT_DATE())
+);
+
+-- 5.2 Remove override when testing complete:
+-- CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!REMOVE_USER_QUOTA_OVERRIDE('AI_POC_USER_1', 'DAILY');
+
+-- 5.3 MANDATORY POST-DEMO HYGIENE: revert TIER_1H (12x cost) back to TIER_6H!
+CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET!SET_REFRESH_TIER('TIER_6H');
+
+-- 5.4 If you enabled REVOKE_DEMO_ROLE=TRUE during mitigation demo, restore USAGE:
+-- GRANT USAGE ON AI GATEWAY SNOWFLAKE TO ROLE AI_GATEWAY_DEMO_ROLE;
+
+-- 5.5 Optional full teardown (uncomment only when retiring the POC):
+-- CALL HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA!SET_BLOCK_ENFORCEMENT_ENABLED(FALSE, FALSE);
+-- DROP SNOWFLAKE.CORE.QUOTA IF EXISTS HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_USER_QUOTA;
+-- DROP SNOWFLAKE.CORE.BUDGET IF EXISTS HORIZON_POC_DB.AI_FINOPS.AI_GATEWAY_TEAM_BUDGET;
+-- DROP USER IF EXISTS AI_POC_USER_1;
+-- DROP USER IF EXISTS AI_POC_USER_2;
+-- DROP ROLE IF EXISTS AI_GATEWAY_DEMO_ROLE;
+-- DROP ROLE IF EXISTS FINOPS_MONITOR_ROLE;
+-- DROP NETWORK POLICY IF EXISTS AI_GATEWAY_POC_NET_POLICY;
+-- DROP NOTIFICATION INTEGRATION IF EXISTS FINOPS_BUDGET_EMAIL_INT;
+-- DROP SCHEMA IF EXISTS HORIZON_POC_DB.AI_FINOPS;

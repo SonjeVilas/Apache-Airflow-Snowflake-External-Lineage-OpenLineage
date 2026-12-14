@@ -1,0 +1,10 @@
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
+# Internal roadmap workbook & Excel lock files
+*.xlsx
+~$*
+
+# Local-only scripts excluded from this push
+test_external_lineage.py
